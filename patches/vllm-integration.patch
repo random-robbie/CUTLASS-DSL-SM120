@@ -1,0 +1,95 @@
+diff --git a/vllm/config/kernel.py b/vllm/config/kernel.py
+index 918035b..3dfc75e 100644
+--- a/vllm/config/kernel.py
++++ b/vllm/config/kernel.py
+@@ -143,6 +143,10 @@ InTreeMoEBackend = Literal[
+     "flashinfer_moe_ep_cutedsl",
+     "flashinfer_b12x",
+     "b12x",
++    # Experimental: scratch-patched b12x copy with clamped_relu2 added, for
++    # ML5 on SM120. Opt-in only -- never selected by "auto". See
++    # vllm/models/mistral/mistral_large5/nvidia/b12x_clamped_relu2_experts.py
++    "b12x_experimental",
+     "flashinfer_moe_ep_mega_deep_gemm",
+     "marlin",
+     "humming",
+diff --git a/vllm/model_executor/layers/fused_moe/oracle/mxfp4.py b/vllm/model_executor/layers/fused_moe/oracle/mxfp4.py
+index 0389de5..fd1daf2 100644
+--- a/vllm/model_executor/layers/fused_moe/oracle/mxfp4.py
++++ b/vllm/model_executor/layers/fused_moe/oracle/mxfp4.py
+@@ -102,6 +102,12 @@ class Mxfp4MoeBackend(Enum):
+     # b12x backends
+     B12X_MXFP4_MXFP8 = "B12X_MXFP4_MXFP8"
+     B12X_MXFP4_BF16 = "B12X_MXFP4_BF16"
++    # Experimental: scratch-patched b12x copy with a clamped_relu2 activation
++    # kernel added, for ML5 on SM120. Only reachable via the explicit
++    # moe_backend="b12x_experimental" opt-in -- never selected by "auto" or
++    # any existing backend name. See
++    # vllm/models/mistral/mistral_large5/nvidia/b12x_clamped_relu2_experts.py
++    B12X_EXPERIMENTAL_MXFP4_MXFP8 = "B12X_EXPERIMENTAL_MXFP4_MXFP8"
+     # DeepGEMM FP8xFP4 backend (SM100+)
+     DEEPGEMM_MXFP4 = "DEEPGEMM_MXFP4"
+     # FlashInfer TRTLLM backends
+@@ -192,6 +198,13 @@ def backend_to_kernel_cls(
+ 
+         return [B12xExperts]
+ 
++    elif backend == Mxfp4MoeBackend.B12X_EXPERIMENTAL_MXFP4_MXFP8:
++        from vllm.models.mistral.mistral_large5.nvidia.b12x_clamped_relu2_experts import (
++            B12xClampedRelu2Experts,
++        )
++
++        return [B12xClampedRelu2Experts]
++
+     elif backend == Mxfp4MoeBackend.DEEPGEMM_MXFP4:
+         from vllm.model_executor.layers.fused_moe.experts.deep_gemm_moe import (
+             DeepGemmFP4Experts,
+@@ -362,6 +375,7 @@ def map_mxfp4_backend(runner_backend: MoEBackend) -> list[Mxfp4MoeBackend]:
+     """
+     mapping: dict[str, list[Mxfp4MoeBackend]] = {
+         "b12x": list(B12X_BACKENDS),
++        "b12x_experimental": [Mxfp4MoeBackend.B12X_EXPERIMENTAL_MXFP4_MXFP8],
+         "cutlass": [Mxfp4MoeBackend.CUTLASS_MXFP4_MXFP4],
+         "deep_gemm": [Mxfp4MoeBackend.DEEPGEMM_MXFP4],
+         "flashinfer_trtllm": [
+@@ -483,7 +497,10 @@ def _backend_activation_key(backend: Mxfp4MoeBackend) -> QuantKey | None:
+     """Map backend to the activation key used for selection."""
+     if backend == Mxfp4MoeBackend.DEEPGEMM_MXFP4:
+         return kFp8Dynamic128Sym
+-    if backend == Mxfp4MoeBackend.B12X_MXFP4_MXFP8:
++    if backend in (
++        Mxfp4MoeBackend.B12X_MXFP4_MXFP8,
++        Mxfp4MoeBackend.B12X_EXPERIMENTAL_MXFP4_MXFP8,
++    ):
+         return kMxfp8Dynamic
+     if backend == Mxfp4MoeBackend.AITER_MXFP4_MXFP8:
+         # TODO: Use the real activation key once selection can preserve priority.
+@@ -1867,7 +1884,10 @@ def make_mxfp4_moe_quant_config(
+     if mxfp4_backend in FLASHINFER_MOE_EP_MXFP4_BACKENDS:
+         # The megakernel quantizes activations itself and owns its scales.
+         return FusedMoEQuantConfig.make("nvfp4", weight_dtype="mxfp4")
+-    if mxfp4_backend == Mxfp4MoeBackend.B12X_MXFP4_MXFP8:
++    if mxfp4_backend in (
++        Mxfp4MoeBackend.B12X_MXFP4_MXFP8,
++        Mxfp4MoeBackend.B12X_EXPERIMENTAL_MXFP4_MXFP8,
++    ):
+         return mxfp4_mxfp8_moe_quant_config(
+             w1_bias=w1_bias,
+             w2_bias=w2_bias,
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/mxfp4_routed_experts.py b/vllm/models/mistral/mistral_large5/nvidia/mxfp4_routed_experts.py
+index e4a370f..8453ec7 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/mxfp4_routed_experts.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/mxfp4_routed_experts.py
+@@ -499,6 +499,12 @@ class MistralModelOptMxfp4Mxfp8RoutedExpertsConfig(ModelOptMxFp8Config):
+         self, layer: torch.nn.Module, prefix: str
+     ) -> QuantizeMethodBase | None:
+         if isinstance(layer, RoutedExperts) and not self.is_layer_excluded(prefix):
++            # SM120 (RTX PRO 6000 / RTX 50xx): the CuTe-DSL W4A8 experts are
++            # SM100-only, so packed MXFP4 checkpoints take the generic MXFP4
++            # path. Only Humming supports CLAMPED_RELU2_NO_MUL there, so serve
++            # with `--moe-backend humming`.
++            if current_platform.is_device_capability(120) and self.packed_routed_experts:
++                return Mxfp4MoEMethod(moe=layer.moe_config)
+             if current_platform.is_device_capability(90):
+                 if self.packed_routed_experts:
+                     return Mxfp4MoEMethod(moe=layer.moe_config)
